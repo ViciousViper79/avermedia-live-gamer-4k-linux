@@ -1,0 +1,128 @@
+--- a/drivers/usb/host/xhci-ring.c
++++ b/drivers/usb/host/xhci-ring.c
+@@ -2911,41 +2911,96 @@
+			 * maybe a Link TD or the last TRB of the previous TD. The command
+			 * completion handle will take care the rest.
+			 */
+-			if (trb_comp_code == COMP_STOPPED ||
+-			    trb_comp_code == COMP_STOPPED_LENGTH_INVALID) {
+-				return 0;
+-			}
+-
+-			/*
+-			 * Some hosts give a spurious success event after a short
+-			 * transfer or error on last TRB. Ignore it.
+-			 */
+-				if (xhci_spurious_success_tx_event(xhci, ep_ring)) {
+-					xhci_dbg(xhci, "Spurious event dma %pad, comp_code %u after %u\n",
+-						 &ep_trb_dma, trb_comp_code, ep_ring->old_trb_comp_code);
+-					ep_ring->old_trb_comp_code = 0;
++				if (trb_comp_code == COMP_STOPPED ||
++				    trb_comp_code == COMP_STOPPED_LENGTH_INVALID) {
+					return 0;
+				}
+
++				/*
++				 * Some ASMedia controllers appear to complete the
++				 * current bulk IN TD but report the success event on
++				 * a later queued TD. If the event DMA matches one of
++				 * the following TDs, retire the skipped TDs and
++				 * continue handling the matched one instead of
++				 * tearing the host down.
++				 */
+				if (trb_comp_code == COMP_SUCCESS &&
+-				    usb_endpoint_xfer_bulk(&td->urb->ep->desc)) {
+-					xhci_warn(xhci,
+-						  "Bulk success mismatch context slot %u ep %u addr 0x%02x old_comp_code %u stream %u ring-deq %016llx td-start %016llx td-end %016llx event %016llx\n",
+-						  slot_id, ep_index,
+-						  td->urb->ep->desc.bEndpointAddress,
+-						  ep_ring->old_trb_comp_code,
+-						  td->urb->stream_id,
+-						  (unsigned long long)xhci_trb_virt_to_dma(ep_ring->deq_seg,
+-											   ep_ring->dequeue),
+-						  (unsigned long long)xhci_trb_virt_to_dma(td->start_seg,
+-											   td->start_trb),
+-						  (unsigned long long)xhci_trb_virt_to_dma(td->end_seg,
+-											   td->end_trb),
+-						  (unsigned long long)ep_trb_dma);
++				    (xhci->quirks & XHCI_SPURIOUS_SUCCESS) &&
++				    usb_endpoint_xfer_bulk(&td->urb->ep->desc) &&
++				    usb_endpoint_dir_in(&td->urb->ep->desc) &&
++				    !list_is_last(&td->td_list, &ep_ring->td_list)) {
++					struct xhci_td *td_scan = td;
++					struct xhci_td *td_match = NULL;
++					unsigned int skipped_tds = 0;
++
++					while (!list_is_last(&td_scan->td_list, &ep_ring->td_list)) {
++						td_scan = list_next_entry(td_scan, td_list);
++						ep_seg = trb_in_td(td_scan, ep_trb_dma);
++						if (!ep_seg)
++							continue;
++
++						td_match = td_scan;
++						break;
++					}
++
++					if (td_match) {
++						xhci_warn(xhci,
++							  "Bulk success event matched later TD slot %u ep %u addr 0x%02x current %016llx later %016llx event %016llx\n",
++							  slot_id, ep_index,
++							  td->urb->ep->desc.bEndpointAddress,
++							  (unsigned long long)xhci_trb_virt_to_dma(td->start_seg,
++												   td->start_trb),
++							  (unsigned long long)xhci_trb_virt_to_dma(td_match->start_seg,
++												   td_match->start_trb),
++							  (unsigned long long)ep_trb_dma);
++
++						while (td != td_match) {
++							struct xhci_td *td_next = list_next_entry(td, td_list);
++
++							xhci_dequeue_td(xhci, td, ep_ring, td->status);
++							td = td_next;
++							skipped_tds++;
++						}
++
++						xhci_warn(xhci,
++							  "Advanced %u bulk TD(s) to recover later success event on slot %u ep %u\n",
++							  skipped_tds, slot_id, ep_index);
++					}
+				}
+
+-				/* HC is busted, give up! */
+-				goto debug_finding_td;
++				if (!ep_seg) {
++					/*
++					 * Some hosts give a spurious success event after a short
++					 * transfer or error on last TRB. Ignore it.
++					 */
++					if (xhci_spurious_success_tx_event(xhci, ep_ring)) {
++						xhci_dbg(xhci, "Spurious event dma %pad, comp_code %u after %u\n",
++							 &ep_trb_dma, trb_comp_code,
++							 ep_ring->old_trb_comp_code);
++						ep_ring->old_trb_comp_code = 0;
++						return 0;
++					}
++
++					if (trb_comp_code == COMP_SUCCESS &&
++					    usb_endpoint_xfer_bulk(&td->urb->ep->desc)) {
++						xhci_warn(xhci,
++							  "Bulk success mismatch context slot %u ep %u addr 0x%02x old_comp_code %u stream %u ring-deq %016llx td-start %016llx td-end %016llx event %016llx\n",
++							  slot_id, ep_index,
++							  td->urb->ep->desc.bEndpointAddress,
++							  ep_ring->old_trb_comp_code,
++							  td->urb->stream_id,
++							  (unsigned long long)xhci_trb_virt_to_dma(ep_ring->deq_seg,
++												   ep_ring->dequeue),
++							  (unsigned long long)xhci_trb_virt_to_dma(td->start_seg,
++												   td->start_trb),
++							  (unsigned long long)xhci_trb_virt_to_dma(td->end_seg,
++												   td->end_trb),
++							  (unsigned long long)ep_trb_dma);
++					}
++
++					/* HC is busted, give up! */
++					goto debug_finding_td;
++				}
+			}
+
+		if (ep->skip) {

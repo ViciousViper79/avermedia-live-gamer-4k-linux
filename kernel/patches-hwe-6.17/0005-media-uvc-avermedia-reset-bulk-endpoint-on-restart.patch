@@ -1,0 +1,104 @@
+--- a/drivers/media/usb/uvc/uvc_video.c
++++ b/drivers/media/usb/uvc/uvc_video.c
+@@ -2058,6 +2058,37 @@ static int uvc_init_video_bulk(struct uvc_streaming *stream,
+	return 0;
+ }
+
++static void uvc_video_reset_bulk_endpoint(struct uvc_streaming *stream)
++{
++	struct usb_host_endpoint *ep;
++	unsigned int pipe;
++	int ret;
++
++	ep = uvc_find_endpoint(&stream->intf->altsetting[0],
++			       stream->header.bEndpointAddress);
++	if (!ep)
++		return;
++
++	if (stream->dev->quirks & UVC_QUIRK_BULK_EP_RESET) {
++		ret = usb_set_interface(stream->dev->udev, stream->intfnum, 0);
++		if (ret < 0)
++			dev_warn(&stream->intf->dev,
++				 "Failed to reassert altsetting 0 before bulk restart (%d).\n",
++				 ret);
++	}
++
++	if (usb_endpoint_dir_in(&ep->desc))
++		pipe = usb_rcvbulkpipe(stream->dev->udev, ep->desc.bEndpointAddress);
++	else
++		pipe = usb_sndbulkpipe(stream->dev->udev, ep->desc.bEndpointAddress);
++
++	ret = usb_clear_halt(stream->dev->udev, pipe);
++	if (ret < 0)
++		dev_warn(&stream->intf->dev,
++			 "Failed to clear halt on bulk video endpoint 0x%02x (%d).\n",
++			 ep->desc.bEndpointAddress, ret);
++}
++
+ /*
+  * Initialize isochronous/bulk URBs and allocate transfer buffers.
+  */
+@@ -2153,6 +2180,9 @@ static int uvc_video_start_transfer(struct uvc_streaming *stream,
+		if (usb_endpoint_maxp(&ep->desc) == 0)
+			return -EIO;
+
++		if (stream->dev->quirks & UVC_QUIRK_BULK_EP_RESET)
++			uvc_video_reset_bulk_endpoint(stream);
++
+		ret = uvc_init_video_bulk(stream, ep, gfp_flags);
+	}
+
+@@ -2408,19 +2440,13 @@ void uvc_video_stop_streaming(struct uvc_streaming *stream)
+		usb_set_interface(stream->dev->udev, stream->intfnum, 0);
+	} else {
+		/*
+-		 * UVC doesn't specify how to inform a bulk-based device
+-		 * when the video stream is stopped. Windows sends a
+-		 * CLEAR_FEATURE(HALT) request to the video streaming
+-		 * bulk endpoint, mimic the same behaviour.
++		 * UVC doesn't specify how to inform a bulk-based device when
++		 * the video stream is stopped. Windows sends a
++		 * CLEAR_FEATURE(HALT) request to the video streaming bulk
++		 * endpoint, mimic the same behaviour. Some devices also need a
++		 * fresh altsetting 0 request before the next bulk restart.
+		 */
+-		unsigned int epnum = stream->header.bEndpointAddress
+-				   & USB_ENDPOINT_NUMBER_MASK;
+-		unsigned int dir = stream->header.bEndpointAddress
+-				 & USB_ENDPOINT_DIR_MASK;
+-		unsigned int pipe;
+-
+-		pipe = usb_sndbulkpipe(stream->dev->udev, epnum) | dir;
+-		usb_clear_halt(stream->dev->udev, pipe);
++		uvc_video_reset_bulk_endpoint(stream);
+	}
+
+	uvc_video_clock_cleanup(&stream->clock);
+--- a/drivers/media/usb/uvc/uvc_driver.c
++++ b/drivers/media/usb/uvc/uvc_driver.c
+@@ -2723,6 +2723,15 @@ static const struct usb_device_id uvc_ids[] = {
+	  .bInterfaceSubClass	= 1,
+	  .bInterfaceProtocol	= 0,
+	  .driver_info		= UVC_INFO_QUIRK(UVC_QUIRK_NO_RESET_RESUME) },
++	/* AVerMedia Live Gamer 4K 2.1 */
++	{ .match_flags		= USB_DEVICE_ID_MATCH_DEVICE
++				| USB_DEVICE_ID_MATCH_INT_INFO,
++	  .idVendor		= 0x07ca,
++	  .idProduct		= 0x0575,
++	  .bInterfaceClass	= USB_CLASS_VIDEO,
++	  .bInterfaceSubClass	= 1,
++	  .bInterfaceProtocol	= 0,
++	  .driver_info		= UVC_INFO_QUIRK(UVC_QUIRK_BULK_EP_RESET) },
+	/* Chicony CNF7129 (Asus EEE 100HE) */
+	{ .match_flags		= USB_DEVICE_ID_MATCH_DEVICE
+				| USB_DEVICE_ID_MATCH_INT_INFO,
+--- a/drivers/media/usb/uvc/uvcvideo.h
++++ b/drivers/media/usb/uvc/uvcvideo.h
+@@ -80,6 +80,7 @@
+ #define UVC_QUIRK_INVALID_DEVICE_SOF	0x00010000
+ #define UVC_QUIRK_MJPEG_NO_EOF		0x00020000
+ #define UVC_QUIRK_MSXU_META		0x00040000
++#define UVC_QUIRK_BULK_EP_RESET		0x00080000
+
+ /* Format flags */
+ #define UVC_FMT_FLAG_COMPRESSED		0x00000001

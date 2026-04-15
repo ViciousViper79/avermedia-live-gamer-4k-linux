@@ -1,0 +1,110 @@
+--- a/drivers/media/usb/uvc/uvc_video.c
++++ b/drivers/media/usb/uvc/uvc_video.c
+@@ -1277,6 +1277,66 @@ static inline enum dma_data_direction uvc_stream_dir(
+	else
+		return DMA_TO_DEVICE;
+ }
++
++static bool uvc_video_is_bulk_in_urb(const struct uvc_urb *uvc_urb)
++{
++	const struct urb *urb = uvc_urb->urb;
++
++	return urb && urb->ep &&
++	       usb_endpoint_xfer_bulk(&urb->ep->desc) &&
++	       usb_endpoint_dir_in(&urb->ep->desc);
++}
++
++static void uvc_video_log_bulk_urb_submit_failure(struct uvc_urb *uvc_urb,
++						  int ret, const char *where)
++{
++	struct uvc_streaming *stream = uvc_urb->stream;
++	struct urb *urb = uvc_urb->urb;
++	const struct usb_endpoint_descriptor *ep = urb && urb->ep
++						 ? &urb->ep->desc : NULL;
++	unsigned int width = stream->cur_frame ? stream->cur_frame->wWidth : 0;
++	unsigned int height = stream->cur_frame ? stream->cur_frame->wHeight : 0;
++	unsigned int dev_state = urb && urb->dev ? urb->dev->state : 0;
++
++	if (!uvc_video_is_bulk_in_urb(uvc_urb))
++		return;
++
++	dev_err(&stream->intf->dev,
++		"Bulk video URB %u submit failed in %s (%d): ep=0x%02x urb_status=%d actual=%u len=%u pipe=0x%08x dev_state=%u frozen=%u async_ops=%u sequence=%u frame=%ux%u interval=%u bulk_header=%u bulk_payload=%u/%u\n",
++		uvc_urb_index(uvc_urb), where, ret,
++		ep ? ep->bEndpointAddress : 0, urb ? urb->status : 0,
++		urb ? urb->actual_length : 0,
++		urb ? urb->transfer_buffer_length : 0,
++		urb ? urb->pipe : 0, dev_state, stream->frozen,
++		uvc_urb->async_operations, stream->sequence, width, height,
++		stream->ctrl.dwFrameInterval, stream->bulk.header_size,
++		stream->bulk.payload_size, stream->bulk.max_payload_size);
++}
++
++static void uvc_video_log_bulk_urb_completion_status(struct uvc_urb *uvc_urb)
++{
++	struct uvc_streaming *stream = uvc_urb->stream;
++	struct urb *urb = uvc_urb->urb;
++	const struct usb_endpoint_descriptor *ep = urb && urb->ep
++						 ? &urb->ep->desc : NULL;
++	unsigned int width = stream->cur_frame ? stream->cur_frame->wWidth : 0;
++	unsigned int height = stream->cur_frame ? stream->cur_frame->wHeight : 0;
++	unsigned int dev_state = urb && urb->dev ? urb->dev->state : 0;
++
++	if (!uvc_video_is_bulk_in_urb(uvc_urb))
++		return;
++
++	dev_warn(&stream->intf->dev,
++		 "Bulk video URB %u completion status=%d: ep=0x%02x actual=%u len=%u pipe=0x%08x dev_state=%u frozen=%u sequence=%u frame=%ux%u interval=%u bulk_header=%u bulk_payload=%u/%u\n",
++		 uvc_urb_index(uvc_urb), urb ? urb->status : 0,
++		 ep ? ep->bEndpointAddress : 0,
++		 urb ? urb->actual_length : 0,
++		 urb ? urb->transfer_buffer_length : 0,
++		 urb ? urb->pipe : 0, dev_state, stream->frozen,
++		 stream->sequence, width, height,
++		 stream->ctrl.dwFrameInterval, stream->bulk.header_size,
++		 stream->bulk.payload_size, stream->bulk.max_payload_size);
++}
+
+ /*
+  * uvc_video_decode_data_work: Asynchronous memcpy processing
+@@ -1308,6 +1372,8 @@ static void uvc_video_copy_data_work(struct work_struct *work)
+-	if (ret < 0)
++	if (ret < 0) {
+		dev_err(&uvc_urb->stream->intf->dev,
+			"Failed to resubmit video URB (%d).\n", ret);
++		uvc_video_log_bulk_urb_submit_failure(uvc_urb, ret, "copy_work");
++	}
+ }
+
+ static void uvc_video_decode_data(struct uvc_urb *uvc_urb,
+@@ -1704,7 +1769,8 @@ static void uvc_video_complete(struct urb *urb)
+	default:
+		dev_warn(&stream->intf->dev,
+			 "Non-zero status (%d) in video completion handler.\n",
+			 urb->status);
++		uvc_video_log_bulk_urb_completion_status(uvc_urb);
+		fallthrough;
+	case -ENOENT:		/* usb_poison_urb() called. */
+		if (stream->frozen)
+@@ -1741,9 +1807,12 @@ static void uvc_video_complete(struct urb *urb)
+	/* If no async work is needed, resubmit the URB immediately. */
+	if (!uvc_urb->async_operations) {
+		ret = usb_submit_urb(uvc_urb->urb, GFP_ATOMIC);
+-		if (ret < 0)
++		if (ret < 0) {
+			dev_err(&stream->intf->dev,
+				"Failed to resubmit video URB (%d).\n", ret);
++			uvc_video_log_bulk_urb_submit_failure(uvc_urb, ret,
++							      "complete");
++		}
+		return;
+	}
+
+@@ -2099,6 +2168,7 @@ static int uvc_video_start_transfer(struct uvc_streaming *stream,
+			dev_err(&stream->intf->dev,
+				"Failed to submit URB %u (%d).\n",
+				uvc_urb_index(uvc_urb), ret);
++			uvc_video_log_bulk_urb_submit_failure(uvc_urb, ret, "start_transfer");
+			uvc_video_stop_transfer(stream, 1);
+			return ret;
+		}

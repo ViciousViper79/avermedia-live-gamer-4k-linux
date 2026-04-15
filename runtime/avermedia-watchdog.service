@@ -1,0 +1,13 @@
+[Unit]
+Description=AVerMedia OBS freeze watchdog
+After=graphical-session.target
+Wants=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/avermedia-watchdog
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

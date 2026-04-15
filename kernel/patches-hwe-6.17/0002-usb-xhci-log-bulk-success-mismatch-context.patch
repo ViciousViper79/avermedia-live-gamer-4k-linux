@@ -1,0 +1,45 @@
+--- a/drivers/usb/host/xhci-ring.c
++++ b/drivers/usb/host/xhci-ring.c
+@@ -2920,16 +2920,33 @@
+			 * Some hosts give a spurious success event after a short
+			 * transfer or error on last TRB. Ignore it.
+			 */
+-			if (xhci_spurious_success_tx_event(xhci, ep_ring)) {
+-				xhci_dbg(xhci, "Spurious event dma %pad, comp_code %u after %u\n",
+-					 &ep_trb_dma, trb_comp_code, ep_ring->old_trb_comp_code);
+-				ep_ring->old_trb_comp_code = 0;
+-				return 0;
+-			}
++				if (xhci_spurious_success_tx_event(xhci, ep_ring)) {
++					xhci_dbg(xhci, "Spurious event dma %pad, comp_code %u after %u\n",
++						 &ep_trb_dma, trb_comp_code, ep_ring->old_trb_comp_code);
++					ep_ring->old_trb_comp_code = 0;
++					return 0;
++				}
++
++				if (trb_comp_code == COMP_SUCCESS &&
++				    usb_endpoint_xfer_bulk(&td->urb->ep->desc)) {
++					xhci_warn(xhci,
++						  "Bulk success mismatch context slot %u ep %u addr 0x%02x old_comp_code %u stream %u ring-deq %016llx td-start %016llx td-end %016llx event %016llx\n",
++						  slot_id, ep_index,
++						  td->urb->ep->desc.bEndpointAddress,
++						  ep_ring->old_trb_comp_code,
++						  td->urb->stream_id,
++						  (unsigned long long)xhci_trb_virt_to_dma(ep_ring->deq_seg,
++											   ep_ring->dequeue),
++						  (unsigned long long)xhci_trb_virt_to_dma(td->start_seg,
++											   td->start_trb),
++						  (unsigned long long)xhci_trb_virt_to_dma(td->end_seg,
++											   td->end_trb),
++						  (unsigned long long)ep_trb_dma);
++				}
+
+-			/* HC is busted, give up! */
+-			goto debug_finding_td;
+-		}
++				/* HC is busted, give up! */
++				goto debug_finding_td;
++			}
+
+		if (ep->skip) {
+			xhci_dbg(xhci,

@@ -1,0 +1,778 @@
+#!/usr/bin/env python3
+
+import argparse
+import json
+import logging
+import subprocess
+import sys
+import time
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+HOME = Path.home()
+OBS_LOG_DIR = HOME / ".var/app/com.obsproject.Studio/config/obs-studio/logs"
+DEFAULT_STATE_DIR = HOME / ".local/state/avermedia-watchdog"
+RECOVER_CMD = [str(HOME / ".local/bin/avermedia-recover")]
+AVERMEDIA_VIDEO_ID = "/dev/v4l/by-id/usb-AVerMedia_Live_Gamer_4K_2.1_5313346900067-video-index0"
+OBS_TIMEOUT_PATTERNS = (
+    f"v4l2-input: {AVERMEDIA_VIDEO_ID}: select timed out",
+    "v4l2-input: /dev/video0: select timed out",
+)
+OBS_RESET_PATTERNS = (
+    f"v4l2-input: {AVERMEDIA_VIDEO_ID}: stream reset successful",
+    "v4l2-input: /dev/video0: stream reset successful",
+)
+OBS_FATAL_PATTERNS = (
+    f"v4l2-input: {AVERMEDIA_VIDEO_ID}: failed to enqueue buffer",
+    f"v4l2-input: {AVERMEDIA_VIDEO_ID}: failed to dequeue buffer",
+    f"v4l2-input: {AVERMEDIA_VIDEO_ID}: Stopped capture after 0 frames",
+    f"v4l2-input: {AVERMEDIA_VIDEO_ID}: Stopped capture after 1 frames",
+    "v4l2-input: /dev/video0: failed to enqueue buffer",
+    "v4l2-input: /dev/video0: failed to dequeue buffer",
+    "v4l2-input: /dev/video0: Stopped capture after 0 frames",
+    "v4l2-input: /dev/video0: Stopped capture after 1 frames",
+    "v4l2-helpers: unable to stop stream",
+)
+OBS_MEDIA_PATTERNS = (
+    "[Media Source 'AverMedia']: Disconnected. Reconnecting...",
+    "MP: Failed to open media: 'udp://127.0.0.1:11000?fifo_size=1000000&overrun_nonfatal=1'",
+    "non-existing PPS 0 referenced",
+    "decode_slice_header error",
+    "no frame!",
+)
+KERNEL_ERROR_PATTERNS = (
+    "xhci_hcd 0000:05:00.0: ERROR Transfer event TRB DMA ptr not part of current TD",
+    "xhci_hcd 0000:05:00.0: Event dma",
+    "xhci_hcd 0000:05:00.0: WARN Set TR Deq Ptr",
+    "uvcvideo 6-1:1.1: Failed to resubmit video URB",
+)
+
+
+class RollingWindow:
+    def __init__(self, seconds: float):
+        self.seconds = seconds
+        self.items: deque[float] = deque()
+
+    def add(self, when: float | None = None) -> None:
+        now = when if when is not None else time.time()
+        self.items.append(now)
+        self.trim(now)
+
+    def trim(self, now: float | None = None) -> None:
+        cutoff = (now if now is not None else time.time()) - self.seconds
+        while self.items and self.items[0] < cutoff:
+            self.items.popleft()
+
+    def count(self) -> int:
+        self.trim()
+        return len(self.items)
+
+    def clear(self) -> None:
+        self.items.clear()
+
+
+class ObsLogTail:
+    def __init__(self, log_dir: Path):
+        self.log_dir = log_dir
+        self.path: Path | None = None
+        self.offset = 0
+        self.initialized = False
+
+    def latest_path(self) -> Path | None:
+        try:
+            return max(self.log_dir.glob("*.txt"), key=lambda path: path.stat().st_mtime)
+        except ValueError:
+            return None
+
+    def _attach(self, latest: Path | None, skip_existing: bool) -> None:
+        self.path = latest
+        if latest is None:
+            self.offset = 0
+            return
+        self.offset = latest.stat().st_size if skip_existing else 0
+
+    def reset_to_end(self) -> None:
+        self._attach(self.latest_path(), skip_existing=True)
+        self.initialized = True
+
+    def read_new_lines(self) -> list[str]:
+        latest = self.latest_path()
+        if latest != self.path:
+            skip_existing = not self.initialized
+            self._attach(latest, skip_existing=skip_existing)
+            self.initialized = True
+
+        if self.path is None or not self.path.exists():
+            return []
+
+        size = self.path.stat().st_size
+        if size < self.offset:
+            self.offset = 0
+
+        with self.path.open("r", encoding="utf-8", errors="replace") as handle:
+            handle.seek(self.offset)
+            lines = handle.readlines()
+            self.offset = handle.tell()
+        return lines
+
+
+class KernelPoller:
+    def __init__(self):
+        self.last_check = time.time()
+        self.recent_lines: dict[str, float] = {}
+
+    def _purge(self) -> None:
+        now = time.time()
+        self.recent_lines = {line: expiry for line, expiry in self.recent_lines.items() if expiry > now}
+
+    def read_new_lines(self) -> list[str]:
+        since = max(self.last_check - 1.0, 0)
+        self.last_check = time.time()
+        cmd = [
+            "journalctl",
+            "-k",
+            "-b",
+            "--since",
+            f"@{int(since)}",
+            "--no-pager",
+            "-o",
+            "short-unix",
+        ]
+        try:
+            proc = subprocess.run(cmd, text=True, capture_output=True, check=True)
+        except subprocess.CalledProcessError:
+            return []
+
+        self._purge()
+        lines: list[str] = []
+        for raw_line in proc.stdout.splitlines():
+            if not raw_line.strip():
+                continue
+            if raw_line in self.recent_lines:
+                continue
+            self.recent_lines[raw_line] = time.time() + 15
+            lines.append(raw_line)
+        return lines
+
+
+def obs_running() -> bool:
+    return subprocess.run(
+        ["pgrep", "-x", "obs"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode == 0
+
+
+def read_last_lines(path: Path, limit: int) -> list[str]:
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        return list(deque(handle, maxlen=limit))
+
+
+def capture_command(cmd: list[str], timeout: int = 5) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, check=False)
+    except FileNotFoundError as error:
+        return 127, "", f"{error}\n"
+    except subprocess.TimeoutExpired as error:
+        stdout = error.stdout or ""
+        stderr = error.stderr or ""
+        if stderr and not stderr.endswith("\n"):
+            stderr += "\n"
+        stderr += f"command timed out after {timeout}s"
+        return 124, stdout, stderr
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def write_json(path: Path, data: dict[str, Any]) -> None:
+    write_text(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+def setup_logging(state_dir: Path) -> logging.Logger:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger("avermedia-watchdog")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(formatter)
+    logger.addHandler(stream_handler)
+
+    file_handler = logging.FileHandler(state_dir / "watchdog.log")
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+
+    return logger
+
+
+def timestamp_now() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+class Watchdog:
+    def __init__(self, args: argparse.Namespace, logger: logging.Logger):
+        self.args = args
+        self.logger = logger
+        self.state_dir: Path = args.state_dir
+        self.incident_root = self.state_dir / "incidents"
+        self.incident_root.mkdir(parents=True, exist_ok=True)
+        self.incident_index = self.state_dir / "incidents.jsonl"
+        self.obs_log = ObsLogTail(OBS_LOG_DIR)
+        self.kernel = KernelPoller()
+        self.obs_timeouts = RollingWindow(args.obs_window)
+        self.obs_slow_timeouts = RollingWindow(args.obs_slow_window)
+        self.obs_stream_resets = RollingWindow(args.obs_reset_window)
+        self.obs_fatal_errors = RollingWindow(args.obs_fatal_window)
+        self.obs_media_errors = RollingWindow(args.media_window)
+        self.kernel_errors = RollingWindow(args.kernel_window)
+        self.obs_match_lines: deque[str] = deque(maxlen=args.capture_match_lines)
+        self.obs_reset_match_lines: deque[str] = deque(maxlen=args.capture_match_lines)
+        self.obs_fatal_match_lines: deque[str] = deque(maxlen=args.capture_match_lines)
+        self.obs_media_match_lines: deque[str] = deque(maxlen=args.capture_match_lines)
+        self.kernel_match_lines: deque[str] = deque(maxlen=args.capture_match_lines)
+        self.last_recovery = 0.0
+        self.obs_was_running = False
+        self.obs_started_at = 0.0
+        self.obs_log.reset_to_end()
+
+    def log_kernel_matches(self, lines: list[str]) -> int:
+        matches = 0
+        for line in lines:
+            if any(pattern in line for pattern in KERNEL_ERROR_PATTERNS):
+                self.kernel_errors.add()
+                self.kernel_match_lines.append(line.rstrip("\n"))
+                matches += 1
+                self.logger.warning("kernel capture error: %s", line)
+        return matches
+
+    def log_obs_matches(self, lines: list[str]) -> int:
+        matches = 0
+        reset_matches = 0
+        fatal_matches = 0
+        media_matches = 0
+        for line in lines:
+            stripped = line.rstrip("\n")
+            if any(pattern in line for pattern in OBS_TIMEOUT_PATTERNS):
+                self.obs_timeouts.add()
+                self.obs_slow_timeouts.add()
+                self.obs_match_lines.append(stripped)
+                matches += 1
+            if any(pattern in line for pattern in OBS_RESET_PATTERNS):
+                self.obs_stream_resets.add()
+                self.obs_reset_match_lines.append(stripped)
+                reset_matches += 1
+            if any(pattern in line for pattern in OBS_FATAL_PATTERNS):
+                self.obs_fatal_errors.add()
+                self.obs_fatal_match_lines.append(stripped)
+                fatal_matches += 1
+            if any(pattern in line for pattern in OBS_MEDIA_PATTERNS):
+                self.obs_media_errors.add()
+                self.obs_media_match_lines.append(stripped)
+                media_matches += 1
+        if matches:
+            self.logger.warning(
+                "obs timeout burst: +%d AVerMedia timeouts (fast=%d slow=%d)",
+                matches,
+                self.obs_timeouts.count(),
+                self.obs_slow_timeouts.count(),
+            )
+        if reset_matches:
+            self.logger.warning(
+                "obs internal reset burst: +%d AVerMedia stream resets (window=%d)",
+                reset_matches,
+                self.obs_stream_resets.count(),
+            )
+        if fatal_matches:
+            self.logger.warning(
+                "obs fatal capture errors: +%d AVerMedia failures (window=%d)",
+                fatal_matches,
+                self.obs_fatal_errors.count(),
+            )
+        if media_matches:
+            self.logger.warning(
+                "obs media burst: +%d AVerMedia ffmpeg errors (window=%d)",
+                media_matches,
+                self.obs_media_errors.count(),
+            )
+        return matches
+
+    def _incident_dir(self, now: float) -> Path:
+        stamp = datetime.fromtimestamp(now, tz=timezone.utc).astimezone().strftime("%Y%m%dT%H%M%S%z")
+        suffix = int((now - int(now)) * 1000)
+        return self.incident_root / f"{stamp}-{suffix:03d}"
+
+    def _collect_state_snapshot(self, incident_dir: Path) -> None:
+        sections = [
+            f"timestamp: {timestamp_now()}",
+            f"obs_running: {obs_running()}",
+            f"obs_log_path: {self.obs_log.latest_path()}",
+            "",
+        ]
+        commands: list[tuple[str, list[str], int]] = [
+            ("uname", ["uname", "-a"], 5),
+            ("pactl_sources", ["pactl", "list", "short", "sources"], 5),
+            ("v4l2_avermedia", ["v4l2-ctl", "--all", "-d", AVERMEDIA_VIDEO_ID], 8),
+            ("lsusb_tree", ["lsusb", "-t"], 5),
+            ("lspci_0500", ["lspci", "-s", "05:00.0", "-vv"], 5),
+            ("fuser_avermedia", ["fuser", "-v", AVERMEDIA_VIDEO_ID], 5),
+        ]
+        for name, cmd, timeout in commands:
+            rc, stdout, stderr = capture_command(cmd, timeout=timeout)
+            sections.append(f"### {name}")
+            sections.append(f"$ {' '.join(cmd)}")
+            sections.append(f"exit={rc}")
+            if stdout:
+                sections.append(stdout.rstrip("\n"))
+            if stderr:
+                sections.append("[stderr]")
+                sections.append(stderr.rstrip("\n"))
+            sections.append("")
+        write_text(incident_dir / "state.txt", "\n".join(sections).rstrip() + "\n")
+
+    def _collect_kernel_snapshot(self, incident_dir: Path, now: float) -> None:
+        since = max(int(now - self.args.snapshot_seconds), 0)
+        rc, stdout, stderr = capture_command(
+            ["journalctl", "-k", "-b", "--since", f"@{since}", "--no-pager"],
+            timeout=8,
+        )
+        text = stdout
+        if stderr:
+            text += ("\n" if text and not text.endswith("\n") else "") + f"[stderr]\n{stderr}"
+        if rc != 0 and not text:
+            text = f"journalctl failed with exit code {rc}\n"
+        write_text(incident_dir / "kernel.log", text)
+
+    def _collect_obs_snapshot(self, incident_dir: Path) -> None:
+        latest = self.obs_log.latest_path()
+        if latest is None or not latest.exists():
+            write_text(incident_dir / "obs-tail.log", "no OBS log file found\n")
+            return
+        tail_lines = read_last_lines(latest, self.args.obs_tail_lines)
+        write_text(incident_dir / "obs-tail.log", "".join(tail_lines))
+
+    def _write_matches(self, incident_dir: Path) -> None:
+        lines = [
+            "# Kernel matches",
+            *self.kernel_match_lines,
+            "",
+            "# OBS timeout matches",
+            *self.obs_match_lines,
+            "",
+            "# OBS internal reset matches",
+            *self.obs_reset_match_lines,
+            "",
+            "# OBS fatal matches",
+            *self.obs_fatal_match_lines,
+            "",
+            "# OBS media matches",
+            *self.obs_media_match_lines,
+        ]
+        write_text(incident_dir / "recent-matches.log", "\n".join(lines).rstrip() + "\n")
+
+    def _write_recovery_output(self, incident_dir: Path, stdout: str, stderr: str) -> None:
+        write_text(incident_dir / "recover.stdout.log", stdout or "")
+        write_text(incident_dir / "recover.stderr.log", stderr or "")
+
+    def _build_incident_record(
+        self,
+        *,
+        incident_dir: Path,
+        detected_at: str,
+        reason: str,
+        obs_count: int,
+        obs_slow_count: int,
+        obs_reset_count: int,
+        obs_fatal_count: int,
+        obs_media_count: int,
+        kernel_count: int,
+        recovery: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {
+            "incident_dir": str(incident_dir),
+            "timestamp": detected_at,
+            "reason": reason,
+            "obs_timeout_count": obs_count,
+            "obs_slow_timeout_count": obs_slow_count,
+            "obs_stream_reset_count": obs_reset_count,
+            "obs_fatal_error_count": obs_fatal_count,
+            "obs_media_error_count": obs_media_count,
+            "kernel_error_count": kernel_count,
+            "obs_log_path": str(self.obs_log.latest_path()) if self.obs_log.latest_path() else None,
+            "kernel_matches": list(self.kernel_match_lines),
+            "obs_matches": list(self.obs_match_lines),
+            "obs_stream_reset_matches": list(self.obs_reset_match_lines),
+            "obs_fatal_matches": list(self.obs_fatal_match_lines),
+            "obs_media_matches": list(self.obs_media_match_lines),
+            "recovery": recovery,
+        }
+
+    def _write_incident_record(
+        self,
+        incident_dir: Path,
+        record: dict[str, Any],
+        *,
+        append_index: bool = True,
+    ) -> None:
+        write_json(incident_dir / "incident.json", record)
+        if append_index:
+            with self.incident_index.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+
+    def _prepare_incident(
+        self,
+        *,
+        detected_at: str,
+        detected_at_epoch: float,
+        reason: str,
+        obs_count: int,
+        obs_slow_count: int,
+        obs_reset_count: int,
+        obs_fatal_count: int,
+        obs_media_count: int,
+        kernel_count: int,
+    ) -> Path:
+        incident_dir = self._incident_dir(detected_at_epoch)
+        incident_dir.mkdir(parents=True, exist_ok=True)
+
+        self._collect_kernel_snapshot(incident_dir, detected_at_epoch)
+        self._collect_obs_snapshot(incident_dir)
+        self._collect_state_snapshot(incident_dir)
+        self._write_matches(incident_dir)
+
+        record = self._build_incident_record(
+            incident_dir=incident_dir,
+            detected_at=detected_at,
+            reason=reason,
+            obs_count=obs_count,
+            obs_slow_count=obs_slow_count,
+            obs_reset_count=obs_reset_count,
+            obs_fatal_count=obs_fatal_count,
+            obs_media_count=obs_media_count,
+            kernel_count=kernel_count,
+            recovery={"pending": True},
+        )
+        self._write_incident_record(incident_dir, record, append_index=False)
+        return incident_dir
+
+    def in_obs_startup_grace(self, now: float | None = None) -> bool:
+        if self.obs_started_at <= 0 or self.args.obs_startup_grace <= 0:
+            return False
+        return (now if now is not None else time.time()) - self.obs_started_at < self.args.obs_startup_grace
+
+    def is_obs_startup_recover(self, now: float | None = None) -> bool:
+        if self.obs_started_at <= 0 or self.args.obs_startup_reset_window <= 0:
+            return False
+        return (now if now is not None else time.time()) - self.obs_started_at < self.args.obs_startup_reset_window
+
+    def maybe_recover(self) -> None:
+        now = time.time()
+        if now - self.last_recovery < self.args.cooldown:
+            return
+
+        obs_count = self.obs_timeouts.count()
+        obs_slow_count = self.obs_slow_timeouts.count()
+        obs_reset_count = self.obs_stream_resets.count()
+        obs_fatal_count = self.obs_fatal_errors.count()
+        obs_media_count = self.obs_media_errors.count()
+        kernel_count = self.kernel_errors.count()
+        within_startup_grace = self.in_obs_startup_grace(now)
+        startup_recover = self.is_obs_startup_recover(now)
+
+        reason = None
+        if kernel_count >= self.args.kernel_threshold:
+            reason = f"kernel_errors={kernel_count}"
+        elif obs_fatal_count >= self.args.obs_fatal_threshold:
+            reason = f"obs_fatal_errors={obs_fatal_count}"
+        elif startup_recover and obs_reset_count >= self.args.obs_reset_threshold:
+            reason = f"obs_internal_resets={obs_reset_count}"
+        elif not within_startup_grace and obs_media_count >= self.args.media_threshold:
+            reason = f"obs_media_errors={obs_media_count}"
+        elif not within_startup_grace and obs_count >= self.args.obs_threshold:
+            reason = f"obs_timeouts_fast={obs_count}"
+        elif not within_startup_grace and obs_slow_count >= self.args.obs_slow_threshold:
+            reason = f"obs_timeouts_slow={obs_slow_count}"
+
+        if reason is None:
+            return
+
+        self.last_recovery = now
+        detected_at = timestamp_now()
+        self.logger.error(
+            "freeze signature detected at %s (%s); starting recovery",
+            detected_at,
+            reason,
+        )
+
+        incident_dir = self._prepare_incident(
+            detected_at=detected_at,
+            detected_at_epoch=now,
+            reason=reason,
+            obs_count=obs_count,
+            obs_slow_count=obs_slow_count,
+            obs_reset_count=obs_reset_count,
+            obs_fatal_count=obs_fatal_count,
+            obs_media_count=obs_media_count,
+            kernel_count=kernel_count,
+        )
+
+        if self.args.dry_run:
+            record = self._build_incident_record(
+                incident_dir=incident_dir,
+                detected_at=detected_at,
+                reason=reason,
+                obs_count=obs_count,
+                obs_slow_count=obs_slow_count,
+                obs_reset_count=obs_reset_count,
+                obs_fatal_count=obs_fatal_count,
+                obs_media_count=obs_media_count,
+                kernel_count=kernel_count,
+                recovery={"dry_run": True, "called": False},
+            )
+            self._write_incident_record(incident_dir, record)
+            self.logger.warning("incident written to %s", incident_dir)
+            self.logger.warning("dry-run active; not calling recovery helper")
+            self.obs_timeouts.clear()
+            self.obs_slow_timeouts.clear()
+            self.obs_stream_resets.clear()
+            self.obs_fatal_errors.clear()
+            self.obs_media_errors.clear()
+            self.kernel_errors.clear()
+            self.obs_match_lines.clear()
+            self.obs_reset_match_lines.clear()
+            self.obs_fatal_match_lines.clear()
+            self.obs_media_match_lines.clear()
+            self.kernel_match_lines.clear()
+            return
+
+        recovery: dict[str, Any] = {"called": True}
+        recover_cmd = list(RECOVER_CMD)
+        startup_skip_soft = startup_recover and reason and (
+            reason.startswith("obs_timeouts_") or reason.startswith("obs_internal_resets=")
+        )
+        if startup_skip_soft:
+            recover_cmd.append("--skip-soft")
+            recovery["skip_soft"] = True
+            self.logger.warning(
+                "startup-related OBS stall detected (%s); skipping soft OBS reopen and going straight to controller reset",
+                reason,
+            )
+        try:
+            proc = subprocess.run(
+                recover_cmd,
+                text=True,
+                capture_output=True,
+                timeout=self.args.recover_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self.logger.error("recovery helper timed out after %ss", self.args.recover_timeout)
+            recovery.update(
+                {
+                    "timeout": True,
+                    "timeout_seconds": self.args.recover_timeout,
+                    "returncode": None,
+                    "stdout": "",
+                    "stderr": "",
+                }
+            )
+        else:
+            recovery.update(
+                {
+                    "timeout": False,
+                    "returncode": proc.returncode,
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+            )
+            if proc.stdout.strip():
+                for line in proc.stdout.strip().splitlines():
+                    self.logger.info("recover: %s", line)
+            if proc.stderr.strip():
+                for line in proc.stderr.strip().splitlines():
+                    self.logger.warning("recover: %s", line)
+            if proc.returncode == 0:
+                self.logger.info("recovery helper completed successfully")
+            else:
+                self.logger.error("recovery helper failed with exit code %d", proc.returncode)
+
+        record = self._build_incident_record(
+            incident_dir=incident_dir,
+            detected_at=detected_at,
+            reason=reason,
+            obs_count=obs_count,
+            obs_slow_count=obs_slow_count,
+            obs_reset_count=obs_reset_count,
+            obs_fatal_count=obs_fatal_count,
+            obs_media_count=obs_media_count,
+            kernel_count=kernel_count,
+            recovery={k: v for k, v in recovery.items() if k not in {"stdout", "stderr"}},
+        )
+        self._write_incident_record(incident_dir, record)
+        self._write_recovery_output(
+            incident_dir,
+            recovery.get("stdout", "") or "",
+            recovery.get("stderr", "") or "",
+        )
+        self.logger.warning("incident written to %s", incident_dir)
+
+        self.obs_timeouts.clear()
+        self.obs_slow_timeouts.clear()
+        self.obs_stream_resets.clear()
+        self.obs_fatal_errors.clear()
+        self.obs_media_errors.clear()
+        self.kernel_errors.clear()
+        self.obs_match_lines.clear()
+        self.obs_reset_match_lines.clear()
+        self.obs_fatal_match_lines.clear()
+        self.obs_media_match_lines.clear()
+        self.kernel_match_lines.clear()
+        time.sleep(self.args.post_recover_sleep)
+
+    def step(self) -> None:
+        running = obs_running()
+        if not running:
+            if self.obs_was_running:
+                self.logger.info("OBS stopped; watchdog idle")
+            self.obs_was_running = False
+            self.obs_started_at = 0.0
+            self.obs_timeouts.clear()
+            self.obs_slow_timeouts.clear()
+            self.obs_stream_resets.clear()
+            self.obs_fatal_errors.clear()
+            self.obs_media_errors.clear()
+            self.kernel_errors.clear()
+            self.obs_match_lines.clear()
+            self.obs_reset_match_lines.clear()
+            self.obs_fatal_match_lines.clear()
+            self.obs_media_match_lines.clear()
+            self.kernel_match_lines.clear()
+            self.obs_log.reset_to_end()
+            return
+
+        if not self.obs_was_running:
+            self.obs_started_at = time.time()
+            if self.args.obs_startup_grace > 0:
+                self.logger.info(
+                    "OBS detected; watchdog active (startup grace %.0fs)",
+                    self.args.obs_startup_grace,
+                )
+            else:
+                self.logger.info("OBS detected; watchdog active")
+        self.obs_was_running = True
+
+        obs_lines = self.obs_log.read_new_lines()
+        self.log_obs_matches(obs_lines)
+
+        kernel_lines = self.kernel.read_new_lines()
+        self.log_kernel_matches(kernel_lines)
+
+        self.maybe_recover()
+
+    def run(self) -> int:
+        self.logger.info(
+            "watchdog started (obs_fast=%d/%ss obs_slow=%d/%ss obs_resets=%d/%ss obs_fatal=%d/%ss media_threshold=%d/%ss kernel_threshold=%d/%ss startup_grace=%ss startup_reset_window=%ss cooldown=%ss dry_run=%s)",
+            self.args.obs_threshold,
+            int(self.args.obs_window),
+            self.args.obs_slow_threshold,
+            int(self.args.obs_slow_window),
+            self.args.obs_reset_threshold,
+            int(self.args.obs_reset_window),
+            self.args.obs_fatal_threshold,
+            int(self.args.obs_fatal_window),
+            self.args.media_threshold,
+            int(self.args.media_window),
+            self.args.kernel_threshold,
+            int(self.args.kernel_window),
+            int(self.args.obs_startup_grace),
+            int(self.args.obs_startup_reset_window),
+            int(self.args.cooldown),
+            self.args.dry_run,
+        )
+
+        self.step()
+        if self.args.once:
+            return 0
+
+        while True:
+            time.sleep(self.args.poll_interval)
+            self.step()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Watch OBS and kernel logs for AVerMedia freeze signatures.")
+    parser.add_argument("--once", action="store_true", help="Run one polling iteration and exit.")
+    parser.add_argument("--dry-run", action="store_true", help="Detect freezes but do not run recovery.")
+    parser.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR, help="Directory for watchdog state files.")
+    parser.add_argument("--poll-interval", type=float, default=2.0, help="Polling interval in seconds.")
+    parser.add_argument("--cooldown", type=float, default=90.0, help="Minimum seconds between recoveries.")
+    parser.add_argument("--obs-threshold", type=int, default=20, help="AVerMedia timeout lines required to recover.")
+    parser.add_argument("--obs-window", type=float, default=6.0, help="OBS timeout counting window in seconds.")
+    parser.add_argument("--obs-slow-threshold", type=int, default=4, help="Slow AVerMedia timeout lines required to recover.")
+    parser.add_argument("--obs-slow-window", type=float, default=25.0, help="Slow OBS timeout counting window in seconds.")
+    parser.add_argument(
+        "--obs-reset-threshold",
+        type=int,
+        default=3,
+        help="OBS internal stream-reset lines required to escalate to controller reset during startup.",
+    )
+    parser.add_argument(
+        "--obs-reset-window",
+        type=float,
+        default=20.0,
+        help="Window for counting OBS internal stream-reset lines.",
+    )
+    parser.add_argument(
+        "--obs-fatal-threshold",
+        type=int,
+        default=1,
+        help="Fatal OBS v4l2 failures required to recover immediately.",
+    )
+    parser.add_argument(
+        "--obs-fatal-window",
+        type=float,
+        default=15.0,
+        help="Window for counting fatal OBS v4l2 failures.",
+    )
+    parser.add_argument(
+        "--obs-startup-grace",
+        type=float,
+        default=45.0,
+        help="Suppress OBS log-based recovery for this many seconds after OBS starts.",
+    )
+    parser.add_argument(
+        "--obs-startup-reset-window",
+        type=float,
+        default=90.0,
+        help="Skip the soft OBS reopen path for timeout-driven recoveries within this many seconds after OBS starts.",
+    )
+    parser.add_argument("--media-threshold", type=int, default=6, help="AVerMedia ffmpeg/UDP error lines required to recover.")
+    parser.add_argument("--media-window", type=float, default=6.0, help="OBS ffmpeg/UDP error counting window in seconds.")
+    parser.add_argument("--kernel-threshold", type=int, default=4, help="Kernel error lines required to recover.")
+    parser.add_argument("--kernel-window", type=float, default=8.0, help="Kernel error counting window in seconds.")
+    parser.add_argument("--snapshot-seconds", type=int, default=180, help="Kernel log snapshot window per incident.")
+    parser.add_argument("--obs-tail-lines", type=int, default=300, help="OBS log lines to save per incident.")
+    parser.add_argument("--capture-match-lines", type=int, default=40, help="Recent matching lines to keep in memory.")
+    parser.add_argument("--recover-timeout", type=int, default=120, help="Recovery helper timeout in seconds.")
+    parser.add_argument("--post-recover-sleep", type=int, default=15, help="Sleep after recovery in seconds.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    logger = setup_logging(args.state_dir)
+    watchdog = Watchdog(args, logger)
+    return watchdog.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

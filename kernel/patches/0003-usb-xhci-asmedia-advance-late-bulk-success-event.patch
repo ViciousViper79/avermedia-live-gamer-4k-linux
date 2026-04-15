@@ -1,0 +1,68 @@
+--- a/drivers/usb/host/xhci-ring.c
++++ b/drivers/usb/host/xhci-ring.c
+@@ -2981,6 +2981,51 @@
+					td = td_next;
+				}
+			}
++
++			/*
++			 * Some ASMedia controllers appear to complete the current
++			 * bulk IN TD but report the success event on a later queued
++			 * TD. If the event DMA matches one of the following TDs,
++			 * retire the skipped TDs and continue handling the matched
++			 * one instead of tearing the host down.
++			 */
++			if (!ep_seg &&
++			    trb_comp_code == COMP_SUCCESS &&
++			    (xhci->quirks & XHCI_SPURIOUS_SUCCESS) &&
++			    usb_endpoint_xfer_bulk(&td->urb->ep->desc) &&
++			    usb_endpoint_dir_in(&td->urb->ep->desc) &&
++			    !list_is_last(&td->td_list, &ep_ring->td_list)) {
++				struct xhci_td *td_scan = td;
++				struct xhci_td *td_match = NULL;
++				struct xhci_segment *match_seg = NULL;
++				unsigned int skipped_tds = 0;
++
++				while (!list_is_last(&td_scan->td_list, &ep_ring->td_list)) {
++					td_scan = list_next_entry(td_scan, td_list);
++					match_seg = trb_in_td(xhci, td_scan->start_seg,
++							      td_scan->first_trb,
++							      td_scan->last_trb,
++							      ep_trb_dma, false);
++					if (match_seg) {
++						td_match = td_scan;
++						break;
++					}
++				}
++
++				if (td_match) {
++					xhci_warn(xhci,
++						  "Bulk success event matched later TD slot %u ep %u addr 0x%02x current %016llx later %016llx event %016llx\n",
++						  slot_id, ep_index,
++						  td->urb->ep->desc.bEndpointAddress,
++						  (unsigned long long)xhci_trb_virt_to_dma(td->start_seg,
++											   td->first_trb),
++						  (unsigned long long)xhci_trb_virt_to_dma(td_match->start_seg,
++											   td_match->first_trb),
++						  (unsigned long long)ep_trb_dma);
++
++					while (td != td_match) {
++						struct xhci_td *td_next = list_next_entry(td, td_list);
++
++						ep_ring->dequeue = td->last_trb;
++						ep_ring->deq_seg = td->last_trb_seg;
++						inc_deq(xhci, ep_ring);
++						xhci_td_cleanup(xhci, td, ep_ring, td->status);
++						td = td_next;
++						skipped_tds++;
++					}
++
++					xhci_warn(xhci,
++						  "Advanced %u bulk TD(s) to recover later success event on slot %u ep %u\n",
++						  skipped_tds, slot_id, ep_index);
++					ep_seg = match_seg;
++				}
++			}
+
+			if (!ep_seg) {
+				if (trb_comp_code == COMP_SUCCESS &&

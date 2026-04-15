@@ -1,0 +1,12 @@
+{
+  "inputKind": "v4l2_input",
+  "sourceName": "AverMedia",
+  "device_id": "/dev/v4l/by-id/usb-AVerMedia_Live_Gamer_4K_2.1_5313346900067-video-index0",
+  "input": 0,
+  "pixelformat": 1196444237,
+  "resolution": 14774687499680,
+  "framerate": 4294967356,
+  "buffering": false,
+  "auto_reset": true,
+  "timeout_frames": 300
+}

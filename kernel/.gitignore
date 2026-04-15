@@ -1,0 +1,4 @@
+# Local source trees, build outputs and packages are intentionally kept out of git.
+work/
+work-*/
+build-*.log
