@@ -1,7 +1,7 @@
 # AVerMedia Kernel Project
 
 This directory contains the kernel-side work for the AVerMedia / OBS freeze and
-restart investigation that was developed on the original `UBERMACHT` host.
+restart investigation that was developed on the original test host.
 
 ## Current read on the bug
 

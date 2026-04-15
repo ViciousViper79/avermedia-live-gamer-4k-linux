@@ -45,9 +45,9 @@ adjust at least:
 
 The original host paths were:
 
-- `/home/viciousviper79/.local/bin/avermedia-recover`
-- `/home/viciousviper79/.local/bin/avermedia-watchdog`
-- `/home/viciousviper79/.config/systemd/user/avermedia-watchdog.service`
+- `~/.local/bin/avermedia-recover`
+- `~/.local/bin/avermedia-watchdog`
+- `~/.config/systemd/user/avermedia-watchdog.service`
 
 ## Typical Usage
 

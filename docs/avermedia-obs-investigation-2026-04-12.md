@@ -78,7 +78,7 @@ OBS-Fehlerbild:
 ### 1. OBS / PipeWire entstoert
 
 - WirePlumber-Override erstellt:
-  - `/home/viciousviper79/.config/wireplumber/main.lua.d/90-disable-avermedia-video.lua`
+  - `~/.config/wireplumber/main.lua.d/90-disable-avermedia-video.lua`
 - Ziel:
   - PipeWire/WirePlumber sollen die AVerMedia-Video-Node nicht fuer Video beanspruchen
   - `libcamera_monitor` deaktivieren
@@ -86,7 +86,7 @@ OBS-Fehlerbild:
 ### 2. Recovery-Helper erstellt
 
 - Script:
-  - `/home/viciousviper79/.local/bin/avermedia-recover`
+  - `~/.local/bin/avermedia-recover`
 - Aufgabe:
   - Controller `0000:05:00.0` resetten
   - AVerMedia wieder enumerieren lassen
@@ -124,9 +124,9 @@ Stand 2026-04-12 spaeter:
 ### 5. Optionaler Freeze-Watchdog
 
 - Script:
-  - `/home/viciousviper79/.local/bin/avermedia-watchdog`
+  - `~/.local/bin/avermedia-watchdog`
 - User-Service:
-  - `/home/viciousviper79/.config/systemd/user/avermedia-watchdog.service`
+  - `~/.config/systemd/user/avermedia-watchdog.service`
 - Standardverhalten:
   - nicht automatisch aktiviert
 - Zweck:
@@ -134,7 +134,7 @@ Stand 2026-04-12 spaeter:
     - `xhci`-Fehlern fuer `0000:05:00.0`
     - massivem OBS-Timeout-Burst auf `/dev/video0`
   - startet danach automatisch:
-    - `/home/viciousviper79/.local/bin/avermedia-recover`
+    - `~/.local/bin/avermedia-recover`
 
 Bedienung:
 
@@ -214,7 +214,7 @@ Fazit:
 ## Status des Custom-Kernels `6.8.12-avermedia1`
 
 - Aktuell laeuft:
-  - `Linux UBERMACHT 6.8.12-avermedia1`
+  - `Linux <host> 6.8.12-avermedia1`
 - Bereits aktiv im xHCI-Pfad:
   - ASMedia `2142` setzt jetzt `XHCI_SPURIOUS_SUCCESS`
   - zusaetzliches Logging fuer den Bulk-Mismatch-Pfad
@@ -267,7 +267,7 @@ Dann sauber weiter so vorgehen:
 3. OBS-Log sichern:
    - `~/.var/app/com.obsproject.Studio/config/obs-studio/logs/`
 4. Fuer den Akutfall:
-   - `/home/viciousviper79/.local/bin/avermedia-recover`
+   - `~/.local/bin/avermedia-recover`
 
 ## Spaeterer Root-Cause / Patch-Plan
 
@@ -295,12 +295,12 @@ Wichtig:
 ## Nützliche Dateien
 
 - Recovery-Helper:
-  - `/home/viciousviper79/.local/bin/avermedia-recover`
+  - `~/.local/bin/avermedia-recover`
 - Watchdog:
-  - `/home/viciousviper79/.local/bin/avermedia-watchdog`
+  - `~/.local/bin/avermedia-watchdog`
 - Lokale AVerMedia-Notizen:
-  - `/home/viciousviper79/.local/share/avermedia/README.md`
+  - `~/.local/share/avermedia/README.md`
 - WirePlumber-Override:
-  - `/home/viciousviper79/.config/wireplumber/main.lua.d/90-disable-avermedia-video.lua`
+  - `~/.config/wireplumber/main.lua.d/90-disable-avermedia-video.lua`
 - OBS-Scene-Collection:
-  - `/home/viciousviper79/.var/app/com.obsproject.Studio/config/obs-studio/basic/scenes/ViciousViper79.json`
+  - `~/.var/app/com.obsproject.Studio/config/obs-studio/basic/scenes/<collection>.json`
