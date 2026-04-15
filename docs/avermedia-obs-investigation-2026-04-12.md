@@ -1,12 +1,14 @@
 # AVerMedia / OBS Investigation Notes
 
-Stand: 2026-04-12
+Snapshot date: 2026-04-12
 
-Hinweis:
+Note:
 
-- Das hier ist der fruehe Roh-Snapshot aus der ersten heissen Debugging-Phase.
-- Der aktuelle Projektueberblick liegt in `../README.md`.
-- Der neueste Kernel-Zwischenstand liegt in `../kernel/notes/research-2026-04-14.md`.
+- This file is an early raw snapshot from the first intense debugging phase.
+- The current project overview lives in `../README.md`.
+- The latest kernel follow-up note lives in `../kernel/notes/research-2026-04-14.md`.
+- Much of the detailed content below is still written in German because it was
+  captured live during the original investigation.
 
 ## Snapshot spaet am Abend
 

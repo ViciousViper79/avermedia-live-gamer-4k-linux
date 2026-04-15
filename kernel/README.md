@@ -1,7 +1,7 @@
 # AVerMedia Kernel Project
 
 This directory contains the kernel-side work for the AVerMedia / OBS freeze and
-restart investigation on `UBERMACHT`.
+restart investigation that was developed on the original `UBERMACHT` host.
 
 ## Current read on the bug
 
@@ -55,7 +55,7 @@ restart investigation on `UBERMACHT`.
 - not boot-tested
 - not upstream-ready
 
-## Current local state
+## Current working layout
 
 - Prepared Ubuntu source trees:
   - `work/linux-source-6.8.0`
